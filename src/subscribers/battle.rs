@@ -172,17 +172,12 @@ unsafe fn get_attack_type_offset(class: Il2CppClass) -> Result<usize> {
 }
 
 #[named]
-fn on_damage(
-    task_context: *const c_void,
-    damage_by_attack_property: *const c_void,
+fn on_damage_common(
     damage_info: *const c_void,
     attacker_ability: RPG_GameCore_TurnBasedAbilityComponent,
     defender_ability: RPG_GameCore_TurnBasedAbilityComponent,
     attacker: RPG_GameCore_GameEntity,
-    defender: RPG_GameCore_GameEntity,
-    attacker_task_single_target: RPG_GameCore_GameEntity,
-    flag: bool,
-    a10: *const c_void,
+    call_original: impl FnOnce() -> bool,
 ) -> bool {
     log::debug!(function_name!());
 
@@ -199,18 +194,7 @@ fn on_damage(
         }
     }();
 
-    let res = ON_DAMAGE_Detour.call(
-        task_context,
-        damage_by_attack_property,
-        damage_info,
-        attacker_ability,
-        defender_ability,
-        attacker,
-        defender,
-        attacker_task_single_target,
-        flag,
-        a10,
-    );
+    let res = call_original();
 
     let hp_final = || -> Result<f64> {
         unsafe {
@@ -417,6 +401,78 @@ fn on_damage(
     });
 
     res
+}
+
+fn on_damage_v10(
+    task_context: *const c_void,
+    damage_by_attack_property: *const c_void,
+    damage_info: *const c_void,
+    attacker_ability: RPG_GameCore_TurnBasedAbilityComponent,
+    defender_ability: RPG_GameCore_TurnBasedAbilityComponent,
+    attacker: RPG_GameCore_GameEntity,
+    defender: RPG_GameCore_GameEntity,
+    attacker_task_single_target: RPG_GameCore_GameEntity,
+    flag: bool,
+    a10: *const c_void,
+) -> bool {
+    on_damage_common(
+        damage_info,
+        attacker_ability,
+        defender_ability,
+        attacker,
+        || {
+            ON_DAMAGE_10_Detour.call(
+                task_context,
+                damage_by_attack_property,
+                damage_info,
+                attacker_ability,
+                defender_ability,
+                attacker,
+                defender,
+                attacker_task_single_target,
+                flag,
+                a10,
+            )
+        },
+    )
+}
+
+fn on_damage_v11(
+    task_context: *const c_void,
+    damage_by_attack_property: *const c_void,
+    damage_info: *const c_void,
+    attacker_ability: RPG_GameCore_TurnBasedAbilityComponent,
+    defender_ability: RPG_GameCore_TurnBasedAbilityComponent,
+    attacker: RPG_GameCore_GameEntity,
+    defender: RPG_GameCore_GameEntity,
+    attacker_task_single_target: RPG_GameCore_GameEntity,
+    flag: bool,
+    a10: *const c_void,
+    // 4.8.51 added System.Nullable<BGMFAGEMHOM>. It is a >8-byte value type,
+    // so the x64 ABI passes a pointer to it; forward it opaquely.
+    a11: *const c_void,
+) -> bool {
+    on_damage_common(
+        damage_info,
+        attacker_ability,
+        defender_ability,
+        attacker,
+        || {
+            ON_DAMAGE_11_Detour.call(
+                task_context,
+                damage_by_attack_property,
+                damage_info,
+                attacker_ability,
+                defender_ability,
+                attacker,
+                defender,
+                attacker_task_single_target,
+                flag,
+                a10,
+                a11,
+            )
+        },
+    )
 }
 
 // Called when a manual skill is used. Does not account for insert skills (out of turn automatic skills)
@@ -1348,7 +1404,8 @@ fn on_reset_all_entity_action_delay(instance: RPG_GameCore_TurnBasedGameMode) {
 }
 
 detour::static_detour! {
-    static ON_DAMAGE_Detour: fn(*const c_void, *const c_void, *const c_void, RPG_GameCore_TurnBasedAbilityComponent, RPG_GameCore_TurnBasedAbilityComponent, RPG_GameCore_GameEntity, RPG_GameCore_GameEntity, RPG_GameCore_GameEntity, bool, *const c_void) -> bool;
+    static ON_DAMAGE_10_Detour: fn(*const c_void, *const c_void, *const c_void, RPG_GameCore_TurnBasedAbilityComponent, RPG_GameCore_TurnBasedAbilityComponent, RPG_GameCore_GameEntity, RPG_GameCore_GameEntity, RPG_GameCore_GameEntity, bool, *const c_void) -> bool;
+    static ON_DAMAGE_11_Detour: fn(*const c_void, *const c_void, *const c_void, RPG_GameCore_TurnBasedAbilityComponent, RPG_GameCore_TurnBasedAbilityComponent, RPG_GameCore_GameEntity, RPG_GameCore_GameEntity, RPG_GameCore_GameEntity, bool, *const c_void, *const c_void) -> bool;
     static ON_COMBO_Detour: fn(*const c_void, RPG_GameCore_TurnBasedGameMode);
     static ON_USE_SKILL_Detour: fn(RPG_GameCore_SkillCharacterComponent, i32, *const c_void, bool, *const c_void, *const c_void, i32) -> bool;
     static ON_SET_LINEUP_Detour: fn(RPG_GameCore_BattleInstance, *const c_void, RPG_GameCore_BattleLineupData, i32, u32, bool);
@@ -1370,35 +1427,60 @@ detour::static_detour! {
 pub fn subscribe() -> Result<()> {
     unsafe {
 
+        // 4.8.51 added a trailing System.Nullable<BGMFAGEMHOM> parameter to the
+        // damage handler. Keep the old 10-argument signature as a fallback for
+        // older clients so one DLL covers both layouts.
+        let damage_args_11 = vec![
+            "RPG.GameCore.TaskContext",
+            "RPG.GameCore.DamageByAttackProperty",
+            "*",
+            "RPG.GameCore.TurnBasedAbilityComponent",
+            "RPG.GameCore.TurnBasedAbilityComponent",
+            "RPG.GameCore.GameEntity",
+            "RPG.GameCore.GameEntity",
+            "RPG.GameCore.GameEntity",
+            "bool",
+            "*",
+            "*",
+        ];
+        let damage_args_10 = vec![
+            "RPG.GameCore.TaskContext",
+            "RPG.GameCore.DamageByAttackProperty",
+            "*",
+            "RPG.GameCore.TurnBasedAbilityComponent",
+            "RPG.GameCore.TurnBasedAbilityComponent",
+            "RPG.GameCore.GameEntity",
+            "RPG.GameCore.GameEntity",
+            "RPG.GameCore.GameEntity",
+            "bool",
+            "*",
+        ];
+
+        // (method, has the 4.8.51 nullable parameter)
         let mut on_damage_method = None;
         for (key, class) in il2cpp_runtime::get_type_table()? {
             if is_obfuscated_name(key) {
-                if let Ok(method) = class.find_method(
-                    "*",
-                    vec![
-                        "RPG.GameCore.TaskContext",
-                        "RPG.GameCore.DamageByAttackProperty",
-                        "*",
-                        "RPG.GameCore.TurnBasedAbilityComponent",
-                        "RPG.GameCore.TurnBasedAbilityComponent",
-                        "RPG.GameCore.GameEntity",
-                        "RPG.GameCore.GameEntity",
-                        "RPG.GameCore.GameEntity",
-                        "bool",
-                        "*",
-                    ],
-                ) {
-                    on_damage_method = Some(method);
+                if let Ok(method) = class.find_method("*", damage_args_11.clone()) {
+                    on_damage_method = Some((method, true));
+                    break;
+                }
+                if let Ok(method) = class.find_method("*", damage_args_10.clone()) {
+                    on_damage_method = Some((method, false));
                     break;
                 }
             }
         }
 
-        let on_damage_method =
+        let (on_damage_method, has_nullable_arg) =
             on_damage_method.ok_or_else(|| anyhow!("Failed to find on_damage method"))?;
 
-        subscribe_function!(ON_DAMAGE_Detour, on_damage_method.va(), on_damage)
-            .context("Failed to initialize on_damage detour")?;
+        if has_nullable_arg {
+            subscribe_function!(ON_DAMAGE_11_Detour, on_damage_method.va(), on_damage_v11)
+                .context("Failed to initialize on_damage detour")?;
+        } else {
+            subscribe_function!(ON_DAMAGE_10_Detour, on_damage_method.va(), on_damage_v10)
+                .context("Failed to initialize on_damage detour")?;
+        }
 
         subscribe_function!(
             ON_RESET_ALL_ENTITY_ACTION_DELAY_Detour,
